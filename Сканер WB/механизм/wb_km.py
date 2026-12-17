@@ -280,7 +280,7 @@ def dm_parse(code):
     if not serial:
         parts = [x for x in rest.split("\x1d")[1:] if x]
         serial = parts[0] if parts else ""
-    serial = cut_crypto_tail(serial).split("%")[0].strip(" %")
+    serial = cut_crypto_tail(serial)
     return gtin, serial[:20]
 def cut_crypto_tail(serial):
     """Отрезать от серийника приклеенный криптохвост (91… 92…), если GS не пришёл.
@@ -292,15 +292,28 @@ def cut_crypto_tail(serial):
     m = re.search(r"91[A-Za-z0-9]{4}9[23][A-Za-z0-9+/]*={0,2}$", serial) or \
         re.search(r"91[A-Za-z0-9]{4}9[23][A-Za-z0-9+/]*={0,2}", serial)
     if m and m.start():
-        return serial[:m.start()]
+        return _serial_head(serial[:m.start()])
     for am in re.finditer(r"91", serial):
         if am.start() in (6, 8, 13, 20):
-            return serial[:am.start()]
+            return _serial_head(serial[:am.start()])
     for am in re.finditer(r"9[123]", serial):
         i = am.start()
         if i and not re.match(r"[A-Za-z0-9]", serial[i - 1]):
-            return serial[:i]
-    return serial
+            return _serial_head(serial[:i])
+    return _serial_head(serial)
+
+
+def _serial_head(s):
+    """Хвост серийника без разделителя-«%».
+
+    Сканер иногда отдаёт разделитель полей как «%»: «ABC123%91EE12%92…». «%» перед
+    следующим полем (91xxxx / 92…) — разделитель. «%» внутри AI 21 (50lr,qQSau%c5) —
+    законный символ серийника и остаётся.
+    """
+    m = re.match(r"^(.*?)%(?=91[0-9A-Za-z]{4}(?:[^0-9A-Za-z]|$)|92[0-9A-Za-z+/=]{10,})", s)
+    if m and m.group(1).strip(" %"):
+        s = m.group(1)
+    return s.strip(" %")
 def _dm_tail(text):
     """Хвост КИЗ после серийника: что осталось от 91/92 и дальше.
 

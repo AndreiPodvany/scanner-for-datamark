@@ -27,6 +27,9 @@ if not defined PY (
 )
 
 if "%~1"=="" (
+  rem Пары прошлых смен уходят в архив data/сессии, сегодняшние остаются:
+  rem иначе вчерашние заказы (уже не на сборке) мешают отправке в WB.
+  if exist "wb_service.py" %PY% wb_service.py clean
   %PY% wb_scanner.py --web
 ) else (
   %PY% wb_scanner.py %*

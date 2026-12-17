@@ -7,6 +7,7 @@
   "000000001": "edit_off"
  },
  "order_regex": "",
+ "aliases": {},
  "allow_f_into_pair": false,
  "km_strict": true,
  "audit": {
@@ -69,5 +70,6 @@
  "store": {
   "archive_days": 90
  },
+ "clear_prev_on_start": true,
  "schema": 1
 }

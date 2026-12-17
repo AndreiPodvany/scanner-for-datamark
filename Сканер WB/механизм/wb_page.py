@@ -104,8 +104,6 @@ window.__wt=setTimeout(function(){ if(!window.__ready) __bad('страница �
  <div class=card><div class=k>Последние сканы</div><div id=sc class=dim>—</div></div>
  <div class=card><div class=k>Последние 30 пар</div><div id=tbl></div></div>
 </div>
-<audio id=aOK src="/snd/ok" preload="auto"></audio>
-<audio id=aBAD src="/snd/bad" preload="auto"></audio>
 <script>
 const $=id=>document.getElementById(id);
 const c=$('c');
@@ -113,7 +111,11 @@ let tmr=null, lastv='', lastt=0;
 // Лист 49: звук — готовый файл, а не синтез. Сервер отдаёт /snd/ok и /snd/bad из папки
 // «звуки», страница просто проигрывает нужный: одинаково во всех браузерах.
 // Какой звук положен — по-прежнему решает сервер (поле snd): страница не гадает.
-const aud={ok:$('aOK'),bad:$('aBAD')};
+const aud={};
+// Лист P: по звуку на действие. Список закрытый — ключ из ответа сервера (поле snd)
+// берётся только отсюда, чужой адрес страница не грузит. Файлы те же, из папки «звуки».
+const SND_KEYS=%SNDKEYS%;
+SND_KEYS.forEach(function(k){try{const a=new Audio('/snd/'+k);a.preload='auto';aud[k]=a;}catch(e){}});
 function snd(k){
   const a=aud[k]; if(!a) return;
   try{ a.currentTime=0; const p=a.play(); if(p&&p.catch) p.catch(()=>{}); }catch(e){}

@@ -64,7 +64,7 @@ try:
     wb_api.WAYS_FILE = os.path.join(DATA, "api_ways.json")
 except Exception:
     pass
-# Файлы рядом с программой: wb_km.py — разбор кодов, wb_page.py — страница сканера.
+# Файлы рядом с программой: wb_km.py — разбор кодов, wb_page.py — разметка страницы, wb_web.py — её сервер.
 # Если папку «механизм» скопировали не целиком, человек должен увидеть просьбу
 # распаковать архив, а не трейсбек ImportError на первой же строке.
 try:
@@ -117,9 +117,11 @@ except ImportError as _import_err:
         raise
     print("")
     print("! не хватает файла программы: %s" % _import_err)
-    print("  рядом с wb_scanner.py должны лежать wb_km.py, wb_page.py, wb_api.py,")
+    print("  рядом с wb_scanner.py должны лежать wb_km.py, wb_page.py, wb_api.py, wb_web.py,")
     print("  wb_lock.py, wb_archive.py, layout_map.py — распакуйте архив целиком.")
     raise SystemExit(1)
+
+from wb_web import serve_web  # noqa: E402  (лист X, F1: страница и сеть — в wb_web.py)
 
 SCHEMA_VERSION = 2
 # «Стоит на сборке» по умолчанию. Совпадает с cfg["audit"]["statuses"].
@@ -134,21 +136,34 @@ RESTORE_DIRNAME = "восстановление"   # Лист 42: сюда кл�
 SOUND_DIRNAME = "звуки"
 # Лист 51: сюда уезжают старые отправленные пары — по месяцам, по строке на запись.
 ARCHIVE_PAIRS_DIRNAME = "архив-пар"
-SOUND_FILES = {"ok": "ок.wav", "bad": "брак.wav"}
+SOUND_FILES = {
+    "ok": "ок.wav", "bad": "брак.wav",
+    # Лист P: звук по действию — файл на каждое событие; создаются рядом с ок/брак.
+    "dm": "01-dm.wav", "wb": "02-wb.wav", "gtin": "03-gtin.wav",
+    "save": "04-save.wav", "upd": "05-upd.wav", "edit": "06-edit.wav",
+    "dup": "07-dup.wav", "err": "08-err.wav", "torn": "09-torn.wav",
+    "noorder": "10-noorder.wav", "mismatch": "11-mismatch.wav",
+    "alias": "14-alias.wav",
+}
 SOUND_CTYPE = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
                ".mp4": "audio/mp4", ".ogg": "audio/ogg", ".oga": "audio/ogg",
                ".flac": "audio/flac"}
 # Что записываем в файлы по умолчанию: (частота Гц, миллисекунды), частота 0 — пауза.
 SOUND_OK_PATTERN = ((1250, 60), (0, 25), (1750, 85))
 SOUND_BAD_PATTERN = ((300, 220),)
-SOUND_NOTE = u"""ПАПКА «звуки»
+SOUND_NOTE = u"""ПАПКА «ЗВУКИ»
 
-Здесь лежат два звука страницы сканера:
+Здесь лежат звуки страницы сканера — по файлу на действие:
     ок.wav    — код принят целиком;
-    брак.wav  — код пришёл обрывком (короче нормы).
+    брак.wav  — код пришёл обрывком (короче нормы);
+    01-dm.wav … 09-torn.wav — приём DataMatrix / стикера / ШК, сохранение,
+        обновление, правка, повтор, ошибка, обрывок;
+    10-noorder.wav — код сохранён, но заказа у него нет;
+    11-mismatch.wav — GTIN относится к одному заказу, а стикер — к другому;
+    14-alias.wav — товар объединён связкой (aliases).
 
 Хотите другой звук — положите рядом свой файл (.mp3, .m4a, .wav — что угодно,
-что играет браузер) и укажите его имя в config.json:
+что играет браузер) с тем же именем или укажите имя в config.json:
 
     "sounds": { "dir": "звуки", "ok": "мой-ок.mp3", "bad": "мой-брак.mp3" }
 
@@ -696,6 +711,9 @@ DEFAULT_CFG = {
         "000000001": "edit_off",
     },
     "order_regex": "",
+    # Связки «старый ШК <-> новый GTIN»: один и тот же товар под двумя карточками WB.
+    # {"4816522700528": "4816522703727"} — код с новым GTIN встанет в заказ старой карточки.
+    "aliases": {},
     "allow_f_into_pair": False,
     "km_strict": True,          # отбраковывать КМ, который заведомо не пройдёт ЧЗ (Лист 34)
     "audit": {"statuses": ["new", "confirm"]},   # что считать «стоит на сборке» (Лист 36)
@@ -899,6 +917,39 @@ def export_quiet(store, warn=None, rows=None):
     except BusyFile as e:
         (warn or print)("! выгрузка не обновилась: %s" % e)
         return None
+def build_aliases(cfg):
+    """cfg["aliases"] -> {13-значный ШК: {другие 13-значные ШК того же товара}}.
+
+    Нужно, когда товар в WB заведён дважды: старая карточка со старым ШК и новая
+    карточка с новым GTIN, а физически это один фартук. Код маркировки несёт НОВЫЙ
+    GTIN, заказ может прийти по СТАРОЙ карточке. Связку объявляет владелец в
+    config.json — программа сама ничего не додумывает.
+    """
+    raw = (cfg or {}).get("aliases")
+    graf = {}
+    if isinstance(raw, dict):
+        for a, b in raw.items():
+            ka, kb = to13(str(a or "")), to13(str(b or ""))
+            if ka and kb and ka != kb:
+                graf.setdefault(ka, set()).add(kb)
+                graf.setdefault(kb, set()).add(ka)
+    # Связка транзитивна: A~B и B~C — один товар. Считаем компоненты связности
+    # обходом в ширину: каждая вершина обходится один раз, семья получается сразу целиком.
+    out = {}
+    for start in graf:
+        if start in out:
+            continue
+        seen, queue = {start}, [start]
+        while queue:
+            for nb in graf.get(queue.pop(), ()):
+                if nb not in seen:
+                    seen.add(nb)
+                    queue.append(nb)
+        for x in seen:
+            out[x] = seen - {x}
+    return out
+
+
 class Store:
     """
     Пары хранятся в data/pairs.json.
@@ -907,6 +958,10 @@ class Store:
       wb_api  — числовой orderId с WB (если удалось сопоставить)
       dm      — DataMatrix ЧЗ
       code    — произвольный код ставится вручную/сканированием режима 'code'
+
+    Связки товаров (cfg["aliases"]) в Store НЕ читаются: их приносит Session
+    через set_alias(). Store, созданный напрямую, сопоставляет заказы только по
+    точному ШК — это осознанно, но об этом надо помнить, вызывая его в обход Session.
     """
     def __init__(self, path=None):
         self.path = path or os.path.join(DATA, "pairs.json")
@@ -916,6 +971,8 @@ class Store:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         except OSError:
             pass
+        self.alias = {}
+        self.alias_err = ""       # почему связки не прочитаны ("" — прочитаны или нет их вовсе)
         self.lock = threading.RLock()
         _clean_stale_tmp(os.path.dirname(self.path))
         raw = read_json(self.path, {"seq": 0, "rows": [], "bcodes": {}}, strict=True)
@@ -1186,6 +1243,37 @@ class Store:
                 seen.setdefault(s, []).append(oid)
         self.skus = {s: v[0] for s, v in seen.items() if len(v) == 1}
 
+    def set_alias(self, cfg):
+        """Взять связки товаров из настроек. Без них программа работает как раньше."""
+        try:
+            self.alias = build_aliases(cfg)
+        except Exception as e:                  # noqa: BLE001 — связки не повод падать
+            self.alias = {}
+            self.alias_err = str(e)
+        return self.alias
+
+    def family(self, gtin):
+        """Все 13-значные ШК, которые владелец объявил одним товаром (включая сам)."""
+        g = to13(str(gtin or ""))
+        if not g:
+            return set()
+        fam = set(self.alias.get(g) or ())
+        fam.add(g)
+        return fam
+
+    def alias_used(self, gtin, oid=None):
+        """Человеческая подпись связки, если GTIN попал в заказ через неё. Иначе ""."""
+        g = to13(str(gtin or ""))
+        if not g:
+            return ""
+        fam = self.family(g) - {g}
+        if not fam:
+            return ""
+        allowed = self.order_skus(oid) if oid is not None else set()
+        if not (fam & allowed):
+            return ""
+        return "%s \u2194 %s" % (g, ", ".join(sorted(fam)))
+
     def order_skus(self, oid):
         """Какие товары (ШК/GTIN-13) стоят в заказе. -> set строк.
 
@@ -1219,22 +1307,33 @@ class Store:
         cands = self.orders_for_gtin(gtin)
         return cands[0] if len(cands) == 1 else None
 
+    def orders_with_skus(self, keys):
+        """Заказы, в составе которых есть товар с любым из этих ШК (13 цифр)."""
+        if not keys:
+            return []
+        out = []
+        for oid, o in (self.orders or {}).items():
+            for s in o.get("skus") or []:
+                if to13(s) in keys:
+                    out.append(oid)
+                    break
+        return out
+
     def orders_for_gtin(self, gtin, ready_only=False):
         """Все заказы WB, в составе которых есть товар с таким GTIN/ШК.
 
         ready_only=True — только те, что ещё на сборке (не отгружены и не
         отменены). Именно так код ищет свой заказ: см. pick_order_for_code().
+
+        Точное совпадение ШК всегда главнее связки: если открыт заказ и по новой
+        карточке, и по старой, код идёт в тот, где стоит ЕГО GTIN. Связка — только
+        запасной путь, когда заказа с этим GTIN нет вовсе.
         """
-        g = gtin_digits(gtin)
-        if not g:
+        fam = self.family(gtin)
+        if not fam:
             return []
-        g = g.lstrip("0")[-13:]
-        out = []
-        for oid, o in (self.orders or {}).items():
-            for s in o.get("skus") or []:
-                if gtin_digits(s).lstrip("0")[-13:] == g:
-                    out.append(oid)
-                    break
+        g = to13(gtin)
+        out = self.orders_with_skus({g}) or self.orders_with_skus(fam - {g})
         if ready_only:
             out = [o for o in out if self.order_ready(o)]
         return out
@@ -1628,6 +1727,10 @@ class Session:
         except Exception:
             pass
         self.log = log
+        self.store.set_alias(cfg)
+        if getattr(self.store, "alias_err", ""):
+            self.log("связки из config.json не прочитаны: %s — работаем без связок"
+                     % self.store.alias_err)
         self.fb = feedback if feedback is not None else Feedback(cfg, log=log)
         _cmds = cfg.get("commands")
         self.cmds = dict(_cmds) if isinstance(_cmds, dict) else {}
@@ -1842,6 +1945,7 @@ class Session:
             return self._say("код записан: %s" % code)
         if kind == "D":
             dropped = None                     # #N, правка на которую снята этим сканом
+            _snd = ""                          # ключ звука: чем кончился этот скан
             exist = self.store.find_by_dm(val)
             if exist and self.edit_id and exist.get("id") == self.edit_id and self.editing:
                 # уже правим эту самую запись — второй раз сканировать незачем
@@ -1888,7 +1992,12 @@ class Session:
                 self.gtin = g
                 oid_g, why_g = self.store.order_for_code(g, wb=self.wt or "")
                 oid_w = self.store.order_by_barcode(self.wt) if self.wt else None
+                _al = self.store.alias_used(g, oid_g) if oid_g else ""
+                if _al:
+                    msg += "   (товар объединён связкой %s)" % _al
+                    _snd = "alias"
                 if oid_g and oid_w and str(oid_g) != str(oid_w):
+                    _snd = "mismatch"
                     msg += "   [!] GTIN относится к заказу %s, а стикер — к %s" % (oid_g, oid_w)
                     # Стикер остался в поле от прошлой посылки, её заказ уже с кодом.
                     # На экране сразу должен стоять стикер того заказа, куда код
@@ -1903,6 +2012,7 @@ class Session:
                     self.wt = self.store.wb_for_order(oid_g) or self.wt
                     msg += "   (по GTIN нашёлся заказ %s)" % oid_g
                 elif not self.wt and why_g:
+                    _snd = "noorder"
                     # Код примется, но уедет в WB только после того, как
                     # появится заказ. Молчать нельзя: иначе «сохранено», а
                     # в WB пусто.
@@ -1915,6 +2025,7 @@ class Session:
                 # «обновлено #N», а получает новую строку.
                 msg += "   (#%s остаётся как была — пара сохранится отдельно)" % dropped
             self.fb.ok("dm")
+            self.fb.outcome("bad" if meta.get("gs_missing") else (_snd or "dm"))
             return self._say(msg + note + lost_note)
         if kind == "S":
             self.free = code
@@ -2090,7 +2201,10 @@ class Session:
         allowed = self.store.order_skus(oid)
         if allowed:
             g13 = to13(g or "")
-            if g13 not in allowed:
+            # Товар обязан быть в заказе. family() включает сам GTIN и все баркоды,
+            # объявленные его вторыми карточками в cfg["aliases"], — поэтому одна проверка
+            # закрывает и обычный случай, и «тот же товар под новой карточкой WB».
+            if not (self.store.family(g) & allowed):
                 self.fb.error()
                 art = (f.get("article") or {}).get(str(oid)) or ""
                 else_oid, _w = self.store.free_order_for_gtin(g)
@@ -2795,6 +2909,9 @@ class Feedback:
         "edit": [(720, 70), (0, 40), (720, 70), (0, 40), (720, 70)],    # код уже был -> правка
         "dup":  [(720, 130)],                                           # повтор подряд
         "err":  [(300, 220)],                                           # ошибка / обрывок
+        "noorder":  [(600, 70), (0, 60), (600, 70)],                    # нет заказа у товара
+        "mismatch": [(520, 80), (0, 50), (520, 80), (0, 50), (520, 80)],  # GTIN и стикер — разные заказы
+        "alias":    [(900, 50), (0, 30), (1250, 50)],                   # товар объединён связкой
         "torn": [(300, 90), (0, 60), (380, 90)],                        # DataMatrix оборван
     }
     WORDS = {
@@ -2825,6 +2942,7 @@ class Feedback:
                 if isinstance(v, list) and v:
                     self.sounds[str(k)] = [tuple(x) for x in v]
         self.events = []        # что пришло (для экрана, тестов, разбора)
+        self.last_key = ""      # последний запрошенный звук — даже при выключенных бипах (Лист P)
         self.spoken = []        # что реально сказали
         self.q = queue.Queue()
         self._thr = None
@@ -2861,11 +2979,20 @@ class Feedback:
         self.sound(kind)
         self.word(kind)
 
+    def outcome(self, kind):
+        """Чем кончился скан — ключ звука для браузера. Слова и бип не добавляет:
+        их уже дал ok()."""
+        self.last_key = kind
+        self._note(("outcome", kind))
+
     def next_pair(self):
         """Пара ушла в файл и поле очистилось под следующий товар."""
         self.say("")
 
     def sound(self, kind):
+        # Лист P: ключ запоминаем ДО проверки snd_on — иначе выключение серверных
+        # бипов выключило бы и звук в браузере (браузер решает по этому ключу).
+        self.last_key = kind
         if not self.snd_on:
             return
         pat = self.sounds.get(kind)
@@ -3491,7 +3618,7 @@ def _sound_names(cfg=None):
     """Как называются файлы: по умолчанию ок.wav / брак.wav, можно переопределить в config.json."""
     snd = (cfg or {}).get("sounds") or {}
     names = dict(SOUND_FILES)
-    for k in ("ok", "bad"):
+    for k in SOUND_FILES:
         v = snd.get(k)
         if isinstance(v, str) and v.strip():
             names[k] = v.strip()
@@ -3523,6 +3650,9 @@ def _wav_bytes(parts, rate=22050, volume=0.7):
     return buf.getvalue()
 
 
+_SND_NO_PATTERN = set()      # о чём уже сказали в лог (по одному разу на ключ)
+
+
 def ensure_sounds(cfg=None):
     """Папка «звуки» с готовыми файлами -> {"ok": путь, "bad": путь}.
 
@@ -3543,15 +3673,29 @@ def ensure_sounds(cfg=None):
         pass
     for k, name in names.items():
         p = name if os.path.isabs(name) else os.path.join(d, name)
-        out[k] = p
         if os.path.isfile(p):
+            out[k] = p
             continue
         ext = os.path.splitext(p)[1].lower()
         if ext not in ("", ".wav"):
+            out[k] = p
             continue        # своё имя с чужим расширением — содержимое не выдумываем
+        if k == "ok":
+            pat = SOUND_OK_PATTERN
+        elif k == "bad":
+            pat = SOUND_BAD_PATTERN
+        else:
+            pat = Feedback.SOUNDS.get(k)
+        if not pat:
+            # образца нет — «ок» вместо него не подставляем: файла нет, ключа в ответе нет
+            if k not in _SND_NO_PATTERN:
+                _SND_NO_PATTERN.add(k)
+                print("! звук «%s»: нет образца — файл не создаю" % k)
+            continue
+        out[k] = p
         try:
             with io.open(p, "wb") as f:
-                f.write(_wav_bytes(SOUND_OK_PATTERN if k == "ok" else SOUND_BAD_PATTERN))
+                f.write(_wav_bytes(pat))
         except OSError:
             pass
     return out
@@ -3586,333 +3730,17 @@ def _web_sound(sess, raw):
     return ""
 
 
-def serve_web(sess, cfg, token, tok_err="", tsrc=""):
-    try:
-        ensure_restore_dir(cfg)
-    except Exception:
-        pass
-    try:
-        ensure_sounds(cfg)          # Лист 49: файлы звуков должны быть до первой страницы
-    except Exception:
-        pass
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib.parse import urlparse
-    prog = Progress()
-    wb = None
-    if token and not tok_err:
-        tok_err = wb_api.token_problem(token)
-    if token and tok_err:
-        print("! ТОКЕН WB НЕ ГОДИТСЯ: %s" % tok_err)
-        print("  причина показана в браузере красным; сканирование при этом работает")
-    if token and not tok_err:
-        wb = wb_api.WBClient(token, base=cfg["api"].get("base", wb_api.BASE))
-    _tok = {"wb": wb}
 
-    def wb_now():
-        """
-        Клиент WB; если токена при старте не было — ещё одна попытка его найти.
 
-        Токен, положенный в папку уже после запуска (или в «токен» рядом с батником,
-        а не с программой), раньше не подхватывался до перезапуска: человек видел
-        «нет токена WB», хотя файл лежит на месте.
-        """
-        if _tok["wb"] is not None:
-            return _tok["wb"]
-        t, src = wb_api.load_token(None, HERE, [ROOT])
-        if not t:
-            return None
-        bad = wb_api.token_problem(t)
-        if bad:
-            sess._say("токен WB не годится: %s — исправьте файл «%s»" % (bad, src), ok=False)
-            return None
-        _tok["wb"] = wb_api.WBClient(t, base=cfg["api"].get("base", wb_api.BASE),
-                                     min_interval=float(cfg["api"].get("min_interval", 0.2)))
-        sess._say("токен WB найден: %s" % src)
-        return _tok["wb"]
+def page_html(state=None):
+    """Готовая страница для браузера: ключи звуков (из SOUND_FILES) и состояние."""
+    html = PAGE.replace("%SNDKEYS%", json.dumps(list(SOUND_FILES)))
+    if state is not None:
+        html = html.replace("%STATE%", state)
+    return html
 
-    def snapshot(extra=None, ok=None):
-        # Все поля состояния берём из sess.state() целиком, а не переписываем
-        # список ключей руками. Раньше здесь перечисляли ключи по одному и
-        # забыли gtin_dm и scans — страница показывала «—» в полях
-        # «GTIN / серийник из DataMatrix» и «Последние сканы».
-        st = dict(sess.state())
-        table = [{"id": r.get("id"), "wb": r.get("wb"), "gtin": r.get("gtin"),
-                  "dm": r.get("dm"), "updated": r.get("updated")}
-                 for r in sess.store.rows[-30:]][::-1]
-        # ok=True всегда — это была ошибка: страница красила «! ошибка» зелёным,
-        # потому что цвет брался из этого поля. Теперь по умолчанию — реальный итог.
-        # Сколько в коде разделителей GS (0x1D): видно, что код уйдёт в ВБ и в
-        # файл ДатаМатрикс с настоящими границами полей, а не склейкой.
-        st["gsn"] = dm_with_gs(st.get("dm") or "").count(GS)
-        st.update({"ok": sess.last_ok if ok is None else ok,
-                   "table": table, "tokerr": tok_err or "",
-                   "prog": prog.get(), "sessfile": os.path.basename(session_file_path(cfg)),
-                   "sesscount": len(sess.session_codes)})
-        if extra:
-            st.update(extra)
-        return st
-    # ------------------------------------------------------------------
-    # Сетевые операции из веб-кнопок: строго по одной.
-    # Раньше prog.claim() стоял только у /api/wb_sync. Двойной клик по
-    # «Отправить DataMatrix в WB» запускал два пуша ОДНИХ ЖЕ строк: второй
-    # получал 409/429, начинались повторы с паузами 1/2/4/8 с, и оба потока
-    # писали в одну строку базы. Теперь все кнопки с WB делят один замок.
-    # ------------------------------------------------------------------
-    _HEAVY = threading.Lock()
 
-    def _busy_word(what):
-        sess._say("%s: уже идёт другая операция с WB \u2014 дождитесь её окончания" % what, ok=False)
 
-    def _heavy(what, fn, *a, **kw):
-        """Выполнить сетевую операцию, если никакая другая не идёт. -> True, если выполнили."""
-        if not _HEAVY.acquire(False):
-            _busy_word(what)
-            return False
-        try:
-            fn(*a, **kw)
-            return True
-        finally:
-            _HEAVY.release()
-
-    def _auto_push_bg(rid, seq):
-        """Автопуш после сохранения — в отдельном потоке, уже после ответа странице.
-
-        Раньше он шёл прямо в обработчике /api/scan до ответа: WB с timeout=30,
-        retries=4 и паузами 1/2/4/8 с держал ответ до ~165 с на один код, и
-        следующий скан отправить было нельзя. Заодно строка передаётся сюда
-        явно (rid, seq): поток не должен «догнать» следующее сохранение и
-        отправить чужую строку.
-        """
-        if not ((cfg or {}).get("push") or {}).get("auto"):
-            return
-        if not rid:
-            return
-        if not _HEAVY.acquire(False):
-            return                      # сейчас идёт другая операция — отправим её кнопкой
-        def _run():
-            try:
-                _auto_push(sess, wb_now(), cfg, rid=rid, seq=seq)
-            except Exception as e:
-                try:
-                    sess._say("автоотправка в WB не удалась: %s" % e, ok=False)
-                except Exception:
-                    pass
-            finally:
-                _HEAVY.release()
-        threading.Thread(target=_run, name="wb-auto-push", daemon=True).start()
-
-    class H(BaseHTTPRequestHandler):
-        # Недосланный запрос (обрыв сети, зависшая вкладка) не должен держать поток вечно.
-        timeout = 30
-
-        def log_message(self, *a):
-            pass
-        def _send(self, code, body, ctype="application/json; charset=utf-8"):
-            if isinstance(body, str):
-                body = body.encode("utf-8")
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                # Браузер закрыл вкладку/перезагрузил страницу — это норма, а не ошибка.
-                # Раньше сюда прилетал трейсбек в консоль, и человек думал, что программа
-                # сломалась.
-                self.close_connection = True
-        def handle_one_request(self):
-            try:
-                BaseHTTPRequestHandler.handle_one_request(self)
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-        def do_GET(self):
-            if _foreign_request(self.headers, self.server.server_address[1]):
-                return self._send(403, json.dumps({"ok": False, "err": "чужой Host/Origin"}))
-            u = urlparse(self.path)
-            if u.path in ("/", "/index.html"):
-                html = PAGE.replace("%STATE%", _js_embed(snapshot()))
-                return self._send(200, html, "text/html; charset=utf-8")
-            if u.path == "/api/state":
-                return self._send(200, json.dumps(snapshot()))
-            if u.path.startswith("/snd/"):
-                key = u.path[5:].split(".")[0].strip().lower()
-                if key in ("ok", "bad"):
-                    try:
-                        path = (ensure_sounds(cfg) or {}).get(key) or ""
-                        with io.open(path, "rb") as f:
-                            body = f.read()
-                    except (OSError, IOError):
-                        body = b""
-                    if body:
-                        ext = os.path.splitext(path)[1].lower()
-                        return self._send(200, body, SOUND_CTYPE.get(ext, "application/octet-stream"))
-                return self._send(404, "{}")
-            self._send(404, "{}")
-        def do_POST(self):
-            if _foreign_request(self.headers, self.server.server_address[1], post=True):
-                return self._send(403, json.dumps({"ok": False, "err": "чужой Host/Origin"}))
-            u = urlparse(self.path)
-            try:
-                n = int((self.headers.get("Content-Length") or "0").strip())
-            except ValueError:
-                n = -1
-            if n < 0 or n > MAX_BODY:
-                # Тело не читаем: его длине нельзя верить. Отвечаем и закрываем соединение.
-                self.close_connection = True
-                return self._send(400 if n < 0 else 413, json.dumps(
-                    {"ok": False, "err": "неверный Content-Length" if n < 0
-                     else "слишком большой запрос (%d байт)" % n}))
-            payload = {}
-            if n:
-                try:
-                    payload = json.loads(self.rfile.read(n).decode("utf-8"))
-                except Exception:
-                    payload = {}
-            if not isinstance(payload, dict):
-                payload = {}
-            try:
-                if u.path == "/api/scan":
-                    code = payload.get("code", "")
-                    if code is None:
-                        code = ""
-                    snd = ""
-                    if not isinstance(code, str):
-                        sess._say("скан пришёл не текстом (%s) — отсканируйте код ещё раз"
-                                  % type(code).__name__, ok=False)
-                    else:
-                        snd = _web_sound(sess, code)   # до feed_many: он дописывает код в bcodes
-                        sess.feed_many(code)
-                        # Автоотправка — в фоне и строго за ту строку, которую только что сохранили.
-                        _auto_push_bg(sess.store.last_saved_id, sess.saved_seq)
-                    return self._send(200, json.dumps(snapshot(extra={"snd": snd})))
-                if u.path == "/api/export":
-                    p = sess.export_now(lambda m: sess._say(m, ok=False))
-                    if p:
-                        sess._say("экспорт: %s, %s" % (os.path.basename(p[0]), os.path.basename(p[1])))
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/del_last":
-                    sess._command("del_last")
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/clear_all":
-                    sess._command("clear_all")
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/edit_off":
-                    # Лист 51: выйти из правки, ничего не записав. Отдельным маршрутом, а не
-                    # через /api/scan: в поле может лежать недоделанная пара, и сканировать
-                    # служебный код ради выхода человек не должен.
-                    sess._command("edit_off")
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/wb_sync":
-                    if not _HEAVY.acquire(False):
-                        _busy_word("загрузка")
-                    elif not prog.claim():
-                        _HEAVY.release()
-                        sess._say("загрузка уже идёт — смотрите полосу сверху", ok=False)
-                    else:
-                        try:
-                            wb_sync(sess, wb_now(), prog=prog)
-                        finally:
-                            prog.release()
-                            _HEAVY.release()
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/wb_status":
-                    _heavy("статусы WB", wb_status_check, sess, wb_now())
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/audit":
-                    _heavy("сверка", wb_audit, sess, wb_now(), payload.get("supply") or None)
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/fill":
-                    _heavy("добивка", wb_fill_start, sess, wb_now(), payload.get("supply") or None)
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/restore_lost":
-                    sess._command("restore_lost")
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/fill_stop":
-                    sess.fill = None
-                    sess._say("добивка остановлена")
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/unset":
-                    _heavy("снятие кода", wb_unset_sgtin, sess, wb_now(), payload.get("oid"))
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/archive_used":
-                    _heavy("архив по WB", wb_archive_used, sess, wb_now())
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/archive_report":
-                    wb_archive_report(sess)
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/wb_push":
-                    _heavy("отправка в WB", wb_push_with_restore, sess, wb_now())
-                    return self._send(200, json.dumps(snapshot()))
-                if u.path == "/api/stop":
-                    self._send(200, json.dumps(snapshot(extra={"stopped": True})))
-                    threading.Timer(0.3, lambda: threading.Thread(
-                        target=srv.shutdown, daemon=True).start()).start()
-                    return
-                if u.path == "/api/save":
-                    sess._command("save")
-                    _auto_push_bg(sess.store.last_saved_id, sess.saved_seq)
-                    return self._send(200, json.dumps(snapshot()))
-            except Exception as e:
-                sess._say("ошибка: %s — повторите действие, если повторяется — перезапустите программу" % e, ok=False)
-                return self._send(200, json.dumps(snapshot(ok=False)))
-            self._send(404, "{}")
-    _web = cfg.get("web") if isinstance(cfg.get("web"), dict) else {}
-    host = _as_str_host(_web.get("host"))
-    port = _as_int(_web.get("port"), 8765, 1, 65535)
-    try:
-        srv = ThreadingHTTPServer((host, port), H)
-    except OSError as e:
-        print("\n  НЕ УДАЛОСЬ ЗАНЯТЬ %s:%d  (%s)" % (host, port, e))
-        print("  Скорее всего это окно уже запущено. Закройте его или смените порт")
-        print("  в config.json → \"web\": {\"port\": 8766}.\n")
-        return 1
-    def _start_sync():
-        """Первый запрос в WB — сразу после старта, ещё до того, как откроется окно."""
-        try:
-            if not prog.claim():
-                return
-            wb_sync(sess, wb_now(), prog=prog)
-        except Exception as e:
-            prog.finish(False, "ошибка загрузки: %s" % e)
-            try:
-                sess._say("WB: ошибка загрузки — %s" % e, ok=False)
-            except Exception:
-                pass
-        finally:
-            prog.release()
-        try:
-            sess._update_session_file()
-        except Exception:
-            pass
-
-    _w0 = wb_now()
-    if _w0 and cfg.get("autosync", True):
-        threading.Thread(target=_start_sync, name="wb-start-sync", daemon=True).start()
-    elif _w0:
-        # Токен на месте, но автоподгрузка выключена в config.json. Раньше и в этом случае
-        # писали «нет токена WB», и человек шёл проверять файл, который в порядке.
-        prog.finish(False, "автоподгрузка заказов выключена (autosync: false) — нажмите "
-                           "«подгрузить новые коды», задания загрузятся")
-        sess._say("автоподгрузка заказов выключена — нажмите «подгрузить новые коды»", ok=False)
-    else:
-        prog.finish(False, "нет токена WB — положите «токен вб.txt» в папку «токен» рядом "
-                           "с программой, сканирование работает и без него")
-    url = "http://%s:%d/" % (host, port)
-    print("Веб-интерфейс: %s  (Ctrl+C в этом окне — стоп)" % url)
-    threading.Timer(0.7, lambda: webbrowser.open(url)).start()
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        try:
-            srv.server_close()
-        except Exception:
-            pass
-        _persist_on_exit(sess)
-    print("\nсканер остановлен. данные: %s" % DATA)
-    return 0
 class Progress:
     """
     Одна полоса загрузки на всю программу: что делается прямо сейчас.
@@ -7101,35 +6929,33 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true",
                     help="не брать замок единственного экземпляра (на свой риск)")
     a = ap.parse_args(argv)
+    # Кодировку вывода выставляем ДО любой ветки: иначе --selftest на консоли
+    # с cp866/ascii падает с UnicodeEncodeError на первом же print с «—» или «✔».
+    # errors="replace" — чтобы даже чужой кодек не мог уронить программу.
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(errors="replace")
+        except Exception:
+            pass
     if a.selftest:
         return selftest()
     if a.voice_test:
         return voice_test(load_cfg())
     if a.scanner_test:
         return scanner_test(load_cfg())
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
     ensure_dirs()
     cfg = load_cfg()
     if a.port:
         cfg["web"]["port"] = _as_int(a.port, 8765, 1, 65535)
-        try:
-            # --port должен остаться в config.json: иначе после перезапуска без
-            # ключа страница окажется на другом адресе, чем в прошлый раз.
-            atomic_write_json(os.path.join(HERE, "config.json"), cfg)
-        except OSError:
-            pass
     read_only = bool(a.export or a.passes or a.supplies or a.supply_info
                      or a.reshipment or a.cancel is not None or a.archive_report)
     if not read_only:
         _lock, busy_code = take_lock(a.force)
         if busy_code is not None:
             if a.web:
-                url = "http://%s:%d/" % (cfg["web"].get("host", "127.0.0.1"),
-                                         int(cfg["web"].get("port", 8765)))
+                disk = load_cfg()          # порт — тот, что на диске, а не из --port
+                url = "http://%s:%d/" % (disk["web"].get("host", "127.0.0.1"),
+                                         int(disk["web"].get("port", 8765)))
                 print("  Сканер уже запущен — открываю %s" % url)
                 try:
                     webbrowser.open(url)
@@ -7138,6 +6964,13 @@ def main(argv=None):
                 time.sleep(1.0)
                 return 0
             return busy_code
+        if a.port:
+            try:
+                # --port должен остаться в config.json: иначе после перезапуска без
+                # ключа страница окажется на другом адресе, чем в прошлый раз.
+                atomic_write_json(os.path.join(HERE, "config.json"), cfg)
+            except OSError:
+                pass
     ensure_restore_dir(cfg)
     store = Store()
     sess = Session(cfg, store)
@@ -7164,14 +6997,34 @@ def main(argv=None):
                              base=cfg["api"].get("base", wb_api.BASE),
                              min_interval=float(cfg["api"].get("min_interval", 0.2)))
     if wb and cfg.get("autosync") and not read_only and not a.web:
-        wb_sync(sess, wb)
+        # Раньше вызов шёл молча и без перехвата: без интернета окно оставалось
+        # пустым на всё время повторов (до двух минут), а WBError летел трейсбеком.
+        print("Загружаю сборочные задания из WB…  (без интернета это займёт до 2 минут)",
+              flush=True)
+        try:
+            wb_sync(sess, wb)
+        except wb_api.WBError as e:
+            _net_err = e
+        except Exception as e:                      # noqa: BLE001 — сеть бывает разной
+            _net_err = e
+        else:
+            _net_err = None
+        if _net_err is not None:
+            print("! WB не ответил: %s" % _net_err, flush=True)
+            print("  сканирование работает без WB; заказы подгрузятся, когда появится сеть",
+                  flush=True)
     if a.export:
         p1, p2 = store.export()
         print("готово:", p1, p2)
         return 0
     if a.sync:
         print("токен:", tsrc or "НЕТ")
-        wb_sync(sess, wb); return 0
+        try:
+            wb_sync(sess, wb)
+        except wb_api.WBError as e:
+            print("! WB не ответил: %s — проверьте интернет и токен" % e)
+            return 3
+        return 0
     if a.push:
         print("токен:", tsrc or "НЕТ")
         only = _parse_ids(a.ids)

@@ -1,0 +1,77 @@
+{
+ "commands": {
+  "123456789": "save",
+  "555555555": "find",
+  "999999999": "del_last",
+  "000000000": "clear",
+  "000000001": "edit_off"
+ },
+ "order_regex": "",
+ "aliases": {
+  "4816522700528": "4816522703727"
+ },
+ "allow_f_into_pair": false,
+ "km_strict": true,
+ "audit": {
+  "statuses": [
+   "new",
+   "confirm"
+  ]
+ },
+ "autosync": true,
+ "api": {
+  "base": "https://marketplace-api.wildberries.ru",
+  "sticker_format": "png",
+  "width": 58,
+  "height": 40,
+  "min_interval": 0.2
+ },
+ "web": {
+  "host": "127.0.0.1",
+  "port": 8765
+ },
+ "input": {
+  "quiet": 0.06,
+  "dm_join": 0.6,
+  "hold": 0.35,
+  "end_on_enter": "auto",
+  "enter_fallback": 1.2,
+  "show_partial": true
+ },
+ "sounds": {
+  "enabled": false,
+  "dir": "звуки",
+  "ok": "ок.wav",
+  "bad": "брак.wav"
+ },
+ "voice": {
+  "enabled": false,
+  "merge": 0.22,
+  "stale": 1.5,
+  "rate": 5,
+  "words": {
+   "dm": "код",
+   "wb": "номер",
+   "gtin": "товар",
+   "save": "сохранено",
+   "edit": "правка",
+   "dup": "повтор",
+   "err": "ошибка"
+  }
+ },
+ "restore": {
+  "dir": "восстановление",
+  "enabled": true
+ },
+ "push": {
+  "auto": false,
+  "skip_used": false,
+  "dir": "отправить в дата матрикс списанные коды",
+  "file_dir": "выгрузка_в_вб"
+ },
+ "store": {
+  "archive_days": 90
+ },
+ "clear_prev_on_start": true,
+ "schema": 1
+}
